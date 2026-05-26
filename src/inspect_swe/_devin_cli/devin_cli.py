@@ -2,6 +2,8 @@
 
 import os
 import shlex
+import uuid
+from logging import getLogger
 from textwrap import dedent
 from typing import Literal
 
@@ -23,7 +25,10 @@ from inspect_swe._util.messages import build_user_prompt
 from inspect_swe._util.trace import trace
 
 from .._util.agentbinary import ensure_agent_binary_installed
+from ._atif import parse_atif
 from .agentbinary import devin_cli_binary_source
+
+logger = getLogger(__name__)
 
 
 @agent
@@ -43,6 +48,7 @@ def devin_cli(
     user: str | None = None,
     sandbox: str | None = None,
     version: Literal["auto", "sandbox", "stable", "latest"] | str = "auto",
+    export_atif: bool = True,
 ) -> Agent:
     """Devin CLI agent.
 
@@ -81,6 +87,14 @@ def devin_cli(
             - ``"stable"`` / ``"latest"``: Download the latest promoted
               version from the Devin CDN.
             - ``"x.y.z"``: Download and use a specific Devin CLI version.
+        export_atif: When ``True`` (default), pass ``--export`` to Devin so
+            the full session trajectory is written in ATIF v1.4 format.
+            After each run the ATIF file is read back from the sandbox,
+            parsed into ``ChatMessageAssistant`` / ``ChatMessageTool``
+            objects, and appended to ``state.messages``.  Aggregated token
+            and cost metrics are emitted via ``trace()``.
+            Set to ``False`` to skip trajectory capture (e.g. for lightweight
+            runs where log size matters).
     """
     # resolve centaur
     if centaur is True:
@@ -119,8 +133,14 @@ def devin_cli(
         host_api_key = os.environ.get("DEVIN_API_KEY", "")
         agent_env: dict[str, str] = {"DEVIN_API_KEY": host_api_key} | (env or {})
 
-        # Base command — prompt is appended per-attempt below.
+        # Base command — prompt and optional --export flag added per-attempt.
         cmd = [devin_binary]
+
+        # Stable export path for the duration of this execute() call.
+        # Each devin -p invocation overwrites it; we read it immediately after.
+        atif_path: str | None = (
+            f"/tmp/devin-atif-{uuid.uuid4().hex}.json" if export_atif else None
+        )
 
         if centaur:
             await _run_devin_cli_centaur(
@@ -135,8 +155,11 @@ def devin_cli(
             attempt_count = 0
 
             while True:
-                # Build the per-attempt command: devin -p "<prompt>"
-                agent_cmd = cmd + ["-p", agent_prompt]
+                # Build the per-attempt command: devin [--export <path>] -p "<prompt>"
+                agent_cmd = cmd.copy()
+                if atif_path is not None:
+                    agent_cmd += ["--export", atif_path]
+                agent_cmd += ["-p", agent_prompt]
 
                 result = await sbox.exec_remote(
                     cmd=["bash", "-c", 'exec 0</dev/null; "$@"', "bash"] + agent_cmd,
@@ -159,6 +182,10 @@ def devin_cli(
                         f"stdout: {result.stdout}\n"
                         f"stderr: {result.stderr}"
                     )
+
+                # Read back the ATIF trajectory and update state.
+                if atif_path is not None:
+                    await _apply_atif(state, sbox, atif_path)
 
                 attempt_count += 1
                 if attempt_count >= attempts.attempts:
@@ -187,6 +214,33 @@ def devin_cli(
         return state
 
     return agent_with(execute, name=name, description=description)
+
+
+async def _apply_atif(
+    state: AgentState,
+    sbox: object,
+    atif_path: str,
+) -> None:
+    """Read the ATIF export file from the sandbox and update *state* in place.
+
+    Appends parsed ``ChatMessageAssistant`` / ``ChatMessageTool`` objects to
+    ``state.messages`` and logs aggregated token/cost metrics via ``trace()``.
+    Errors are logged as warnings so that a missing or corrupt ATIF file
+    never causes the eval to fail.
+    """
+    try:
+        raw: bytes = await sbox.read_file(atif_path)  # type: ignore[attr-defined]
+        atif_messages, atif_metrics = parse_atif(raw)
+        state.messages.extend(atif_messages)
+        trace(
+            "Devin ATIF metrics: "
+            f"prompt_tokens={atif_metrics['total_prompt_tokens']} "
+            f"completion_tokens={atif_metrics['total_completion_tokens']} "
+            f"cached_tokens={atif_metrics['total_cached_tokens']} "
+            f"cost_usd={atif_metrics['total_cost_usd']:.4f}"
+        )
+    except Exception as exc:
+        logger.warning("Failed to read/parse ATIF export from %s: %s", atif_path, exc)
 
 
 async def _run_devin_cli_centaur(

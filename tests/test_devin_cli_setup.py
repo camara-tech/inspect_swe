@@ -1,13 +1,16 @@
 """Tests for the Devin CLI agent install/setup utilities."""
 
 import asyncio
+import json
 
 import pytest
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
+from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
 from inspect_ai.scorer import Score, Scorer, Target, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import sandbox
+from inspect_swe._devin_cli._atif import parse_atif
 from inspect_swe._devin_cli.agentbinary import (
     devin_cli_binary_source,
 )
@@ -71,6 +74,140 @@ def test_platform_mapping_covers_all_sandbox_platforms() -> None:
         assert "linux" in target or "unknown" in target, (
             f"Unexpected target {target!r} for {platform!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# ATIF v1.4 parsing tests (no network, no Docker)
+# ---------------------------------------------------------------------------
+
+
+def given_minimal_atif_document() -> bytes:
+    """Return a minimal ATIF v1.4 document with one agent step."""
+    doc = {
+        "schema_version": "ATIF-v1.4",
+        "session_id": "test-session-1",
+        "agent": {"name": "devin", "version": "2026.5.6-12"},
+        "steps": [
+            {"step_id": 1, "source": "user", "message": "Fix the failing tests."},
+            {
+                "step_id": 2,
+                "source": "agent",
+                "message": "I'll read the test file first.",
+                "tool_calls": [
+                    {
+                        "tool_call_id": "c1",
+                        "function_name": "read",
+                        "arguments": {"path": "tests/test_foo.py"},
+                    }
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "c1",
+                            "content": "def test_foo():\n    assert 1 == 2",
+                            "is_error": False,
+                        }
+                    ]
+                },
+                "metrics": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 40,
+                    "cached_tokens": 200,
+                    "cost_usd": 0.0015,
+                },
+            },
+            {
+                "step_id": 3,
+                "source": "agent",
+                "message": "I've fixed the assertion.",
+                "metrics": {
+                    "prompt_tokens": 600,
+                    "completion_tokens": 25,
+                    "cached_tokens": 0,
+                    "cost_usd": 0.0010,
+                },
+            },
+        ],
+    }
+    return json.dumps(doc).encode()
+
+
+def when_parse_atif_is_called(
+    raw: bytes,
+) -> tuple[list[object], dict[str, int | float]]:
+    """Invoke parse_atif and return (messages, metrics)."""
+    return parse_atif(raw)
+
+
+def test_atif_skips_user_steps_and_returns_assistant_messages() -> None:
+    """Given a typical ATIF doc, user steps are skipped and agent steps become messages."""
+    # Given
+    raw = given_minimal_atif_document()
+
+    # When
+    messages, _ = when_parse_atif_is_called(raw)
+
+    # Then — user step is skipped; two agent steps → assistant + tool + assistant
+    assert len(messages) == 3
+    assert isinstance(messages[0], ChatMessageAssistant)
+    assert isinstance(messages[1], ChatMessageTool)
+    assert isinstance(messages[2], ChatMessageAssistant)
+
+
+def test_atif_populates_tool_call_and_observation_correctly() -> None:
+    """Given an agent step with a tool call and observation, both are captured."""
+    # Given
+    raw = given_minimal_atif_document()
+
+    # When
+    messages, _ = when_parse_atif_is_called(raw)
+
+    # Then — first assistant message carries a ToolCall
+    assistant = messages[0]
+    assert isinstance(assistant, ChatMessageAssistant)
+    assert assistant.tool_calls is not None
+    assert len(assistant.tool_calls) == 1
+    tc = assistant.tool_calls[0]
+    assert tc.id == "c1"
+    assert tc.function == "read"
+    assert tc.arguments == {"path": "tests/test_foo.py"}
+
+    # Then — ChatMessageTool links back to the same call id and function
+    tool_msg = messages[1]
+    assert isinstance(tool_msg, ChatMessageTool)
+    assert tool_msg.tool_call_id == "c1"
+    assert tool_msg.function == "read"
+    content = tool_msg.content
+    assert isinstance(content, str) and "test_foo" in content
+
+
+def test_atif_aggregates_metrics_correctly() -> None:
+    """Given two agent steps with metrics, aggregated totals are summed."""
+    # Given
+    raw = given_minimal_atif_document()
+
+    # When
+    _, metrics = when_parse_atif_is_called(raw)
+
+    # Then
+    assert metrics["total_prompt_tokens"] == 1100  # 500 + 600
+    assert metrics["total_completion_tokens"] == 65  # 40 + 25
+    assert metrics["total_cached_tokens"] == 200  # 200 + 0
+    assert abs(metrics["total_cost_usd"] - 0.0025) < 1e-9  # 0.0015 + 0.0010
+
+
+def test_atif_handles_empty_steps_gracefully() -> None:
+    """Given a document with no steps, parse_atif returns empty messages and zero metrics."""
+    # Given
+    raw = json.dumps({"schema_version": "ATIF-v1.4", "steps": []}).encode()
+
+    # When
+    messages, metrics = when_parse_atif_is_called(raw)
+
+    # Then
+    assert messages == []
+    assert metrics["total_prompt_tokens"] == 0
+    assert metrics["total_cost_usd"] == 0.0
 
 
 # ---------------------------------------------------------------------------
