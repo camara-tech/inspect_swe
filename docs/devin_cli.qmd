@@ -1,0 +1,119 @@
+---
+title: Devin CLI
+agent: devin_cli
+agent_provider: "Cognition"
+agent_name: "Devin CLI"
+agent_url: "https://cli.devin.ai"
+---
+
+## Overview
+
+The `devin_cli()` agent runs [Cognition's Devin CLI](https://cli.devin.ai) inside the Inspect sandbox in non-interactive (`--print`) mode. Unlike the other agents in `inspect_swe`, Devin's model calls are routed directly to **Cognition's cloud API** rather than being proxied back through Inspect's model bridge. This means a valid `DEVIN_API_KEY` is required in the sandbox environment.
+
+All file reads and edits happen locally inside the sandbox. When a run completes, the full session trajectory is exported in [ATIF v1.4](https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md) format and parsed back into `state.messages` so the conversation history and tool calls are visible in the Inspect eval log.
+
+::: callout-important
+#### API Key Required
+
+`devin_cli()` requires a valid `DEVIN_API_KEY`. Set it as a host environment variable before running an evaluation:
+
+```bash
+export DEVIN_API_KEY=<your-key>
+```
+
+The key is automatically forwarded to the sandbox. You can also supply it inline via the `env` parameter:
+
+```python
+devin_cli(env={"DEVIN_API_KEY": "..."})
+```
+:::
+
+::: callout-note
+#### Devin CLI Installation
+
+By default, the agent will download the current stable version of Devin CLI from the Cognition CDN and copy it to the sandbox. You can also exercise more explicit control over which version is used — see the [Installation](#installation) section below for details.
+:::
+
+## Basic Usage
+
+Use the `devin_cli()` agent as you would any Inspect agent. For example, here we use it as the solver in an Inspect task:
+
+``` python
+from inspect_ai import Task, task
+from inspect_ai.dataset import json_dataset
+from inspect_ai.scorer import model_graded_qa
+
+from inspect_swe import devin_cli
+
+@task
+def system_explorer() -> Task:
+    return Task(
+        dataset=json_dataset("dataset.json"),
+        solver=devin_cli(),
+        scorer=model_graded_qa(),
+        sandbox="docker",
+    )
+```
+
+You can also pass the agent as a `--solver` on the command line:
+
+```bash
+inspect eval task.py --solver inspect_swe/devin_cli
+```
+
+## Options
+
+The following options are supported for customizing the behavior of the agent:
+
+|| Option | Description |
+||------------------------------------|------------------------------------|
+|| `system_prompt` | Additional system prompt to prepend to the task prompt (Devin has no separate system-prompt flag in headless mode, so it is concatenated with the user prompt). |
+|| `centaur` | Run in [Centaur Mode](#centaur-mode), which makes Devin CLI available to an Inspect `human_cli()` agent rather than running it unattended. |
+|| `attempts` | Allow the agent to have multiple scored attempts at solving the task. |
+|| `export_atif` | Export the session trajectory in ATIF v1.4 format after each run and parse it into `state.messages` (default: `True`). Set to `False` to skip trajectory capture for lightweight runs. |
+|| `cwd` | Working directory for the Devin CLI session. |
+|| `env` | Environment variables to set for the Devin CLI process. Use `{"DEVIN_API_KEY": "..."}` to supply the API key inline. |
+|| `user` | User to run the Devin CLI as inside the sandbox. |
+|| `sandbox` | Optional sandbox environment name. |
+|| `version` | Version of Devin CLI to use (see [Installation](#installation) below for details). |
+
+: {tbl-colwidths=\[25,75\]}
+
+For example, here we specify a custom system prompt and allow multiple attempts:
+
+```python
+devin_cli(
+    system_prompt="You are an expert in distributed systems.",
+    attempts=3,
+)
+```
+
+## Trajectory Export (ATIF)
+
+By default, `devin_cli()` passes `--export` to every `devin --print` invocation. After each run, the ATIF v1.4 file is read back from the sandbox and parsed into the eval state:
+
+- **`state.messages`** is extended with `ChatMessageAssistant` entries (one per agent turn, with `ToolCall` objects when Devin used tools) and `ChatMessageTool` entries (one per tool result).
+- **Aggregated metrics** (prompt tokens, completion tokens, cached tokens, cost in USD) are emitted via `trace()` and appear in the Inspect transcript.
+
+This means the Inspect eval log for a Devin run shows the full reasoning and tool-call sequence — not just the final outcome — making it straightforward to debug failed samples.
+
+Set `export_atif=False` to disable this behaviour if log size is a concern.
+
+## Installation
+
+By default, the agent downloads the current stable version of Devin CLI from the Cognition CDN manifest and copies it to the sandbox. You can override this behaviour using the `version` option:
+
+|| Option | Description |
+||------------------------------------|------------------------------------|
+|| `"auto"` | Use any available version of Devin CLI in the sandbox, otherwise download the latest. |
+|| `"sandbox"` | Use the version of Devin CLI in the sandbox (raises `RuntimeError` if not available). |
+|| `"stable"` / `"latest"` | Download and use the latest promoted version from the CDN. |
+|| `"x.x.x"` | Download and use a specific version number (e.g. `"2026.5.6-12"`). |
+
+: {tbl-colwidths=\[25,75\]}
+
+{{< include _snippets/agent_installation.md >}}
+
+{{< include _snippets/agent_centaur.md >}}
+
+{{< include _snippets/agent_troubleshooting.md >}}

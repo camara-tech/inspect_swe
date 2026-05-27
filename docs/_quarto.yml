@@ -14,6 +14,7 @@ website:
           - href: codex_cli.qmd
           - href: gemini_cli.qmd
           - href: opencode.qmd
+          - href: devin_cli.qmd
           - href: mini_swe_agent.qmd
     right:
       - text: Changelog
@@ -31,6 +32,7 @@ website:
             - href: codex_cli.qmd
             - href: gemini_cli.qmd
             - href: opencode.qmd
+            - href: devin_cli.qmd
             - href: mini_swe_agent.qmd
 
 format:
